@@ -48,5 +48,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install postgresql@16
-      - run: PATH="/bin:$PATH" PG_BINDIR="$(brew --prefix postgresql@16)/bin" tests/run.sh
+      # Homebrew has no prebuilt Postgres for Intel Macs, so this comes from conda-forge.
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          environment-name: pg
+          create-args: postgresql=16
+          condarc: |
+            channels: [conda-forge]
+      - run: PATH="/bin:$MAMBA_ROOT_PREFIX/envs/pg/bin:$PATH" PG_BINDIR="$MAMBA_ROOT_PREFIX/envs/pg/bin" tests/run.sh
