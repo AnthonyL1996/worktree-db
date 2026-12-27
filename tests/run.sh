@@ -361,6 +361,17 @@ test_simultaneous_create_for_one_worktree() {
   quiet worktree-db check "$T/wt" || fail 'the loser removed the database of the winner'
 }
 
+test_failed_create_never_deletes_what_another_process_made() {
+  local before
+  plain_worktree
+  before="$(all_databases)"
+  # The first call stands for another process that wins the race. Ours then fails.
+  # shellcheck disable=SC2016
+  shim createdb '"$real" "$@" && "$real" "$@"'
+  must_fail 'could not create' worktree-db create "$T/wt"
+  [[ "$(all_databases)" != "$before" ]] || fail 'deleted the database of the other process'
+}
+
 # ---------------------------------------------------------------- check and list
 
 test_check_notices_problems() {

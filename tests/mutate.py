@@ -57,11 +57,11 @@ MUTATIONS = [
     ("signals ignored after creation", "trap 'INTERRUPTED=1' INT TERM HUP", "trap ':' INT TERM HUP",
      "test_rolls_back_when_interrupted"),
     ("rollback deletes a database it did not create", "  trap rollback EXIT\n", "  CREATED=1\n  trap rollback EXIT\n",
-     "test_simultaneous_create_for_one_worktree"),
+     "test_failed_create_never_deletes_what_another_process_made"),
     ("hook succeeds without the tool", "Do not start a worker here.\" >&2\n  exit 1", "Do not start a worker here.\" >&2\n  exit 0",
      "test_hook_fails_without_the_tool"),
     ("check does not connect", '"${BACKEND}_reachable" || die', "true || die", "test_check_notices_problems"),
-    ("repository ID not atomic", 'ln "$tmp" "$dir/id" 2>/dev/null || true', 'sleep 0.$((RANDOM % 5)); cp "$tmp" "$dir/id"',
+    ("repository ID not atomic", 'ln "$tmp" "$dir/id" 2>/dev/null || true', 'sleep 0.$((RANDOM % 5 + 4)); cp "$tmp" "$dir/id"',
      "test_six_parallel_worktrees"),
 ]
 
