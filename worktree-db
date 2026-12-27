@@ -1,0 +1,652 @@
+#!/usr/bin/env bash
+# worktree-db: one Postgres database or Neon branch per linked Git worktree.
+# SPDX-License-Identifier: MIT
+#
+# Written for the bash 3.2 that macOS ships: no associative arrays, no mapfile,
+# no ${x,,}, no heredoc inside $( ), no expansion of possibly empty arrays.
+set -euo pipefail
+
+VERSION='0.1.0-dev'
+MARKER_PREFIX='worktree-db:v1'
+MAINTENANCE_DB='postgres'
+
+# Byte-wise text handling, so that the same path gives the same name in every locale.
+export LC_ALL=C
+unset CDPATH
+# Git sets some of these for hooks. They would redirect `git -C <path>` to another repository.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX GIT_NAMESPACE GIT_OBJECT_DIRECTORY
+# These would silently send us to a server other than the one written to the env file.
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE
+
+usage() {
+  cat <<'USAGE'
+usage:
+  worktree-db install [--backend postgres|neon]   install the post-checkout hook
+  worktree-db create [path]    create the database or branch for a linked worktree
+  worktree-db check [path]     exit 0 only if its env file and database are both usable
+  worktree-db list             show this repository's worktrees and their databases
+  worktree-db clean <path>     delete that worktree's database and env file
+  worktree-db help | --version
+
+path defaults to the current directory. The backend comes from WORKTREE_DB_BACKEND,
+then `git config worktree-db.backend`, then postgres.
+postgres needs PGUSER. neon needs NEON_PROJECT_ID. See README.md for all settings.
+USAGE
+}
+
+say() { printf 'worktree-db: %s\n' "$*"; }
+warn() { printf 'worktree-db: %s\n' "$*" >&2; }
+die() { printf 'worktree-db: error: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not on PATH."; }
+
+# ---------------------------------------------------------------- text helpers
+
+# Percent-encode every byte except unreserved URL characters. $2=path also keeps '/'.
+urlencode() {
+  local hex h
+  hex="$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n')"
+  while [[ -n "$hex" ]]; do
+    h="${hex:0:2}"
+    hex="${hex:2}"
+    case "$h" in
+      3[0-9] | 4[1-9a-f] | 5[0-9a] | 6[1-9a-f] | 7[0-9a] | 2d | 2e | 5f | 7e)
+        # shellcheck disable=SC2059 # the escape is built from two hex digits
+        printf "\\x$h" ;;
+      2f) if [[ "${2:-}" == path ]]; then printf '/'; else printf '%%2F'; fi ;;
+      *) printf '%%%s' "$(printf '%s' "$h" | tr 'a-f' 'A-F')" ;;
+    esac
+  done
+}
+
+urldecode() { printf '%b' "${1//%/\\x}"; }
+
+# ---------------------------------------------------------------- repository and path
+
+# These are set by resolve_worktree or resolve_for_clean.
+ROOT=''        # physical path of the worktree
+COMMON=''      # physical path of the shared .git directory
+REPO_ID=''     # random identifier of this clone
+NAME=''        # database or branch name
+
+physical_dir() { (cd "$1" 2>/dev/null && pwd -P); }
+
+common_dir_of() {
+  (
+    cd "$1" || exit 1
+    dir="$(git rev-parse --git-common-dir)" || exit 1
+    cd "$dir" && pwd -P
+  )
+}
+
+is_linked() {
+  local git_dir
+  git_dir="$(git -C "$ROOT" rev-parse --absolute-git-dir)" || die "cannot read the Git directory of $ROOT."
+  git_dir="$(physical_dir "$git_dir")" || die "cannot open the Git directory of $ROOT."
+  [[ "$git_dir" != "$COMMON" ]]
+}
+
+reject_newline() {
+  case "$1" in *$'\n'*) die 'paths that contain a newline are not supported.' ;; esac
+}
+
+# For create and check: the linked worktree that contains $1.
+resolve_worktree() {
+  local path="$1" top
+  reject_newline "$PWD/$path"
+  [[ "$path" == /* ]] || path="./$path"
+  [[ -d "$path" ]] || die "no such directory: $1"
+  top="$(git -C "$path" rev-parse --show-toplevel)" || die "not inside a Git worktree: $1"
+  ROOT="$(physical_dir "$top")" || die "cannot open $top."
+  reject_newline "$ROOT"
+  COMMON="$(common_dir_of "$ROOT")" || die "cannot find the repository of $ROOT."
+  is_linked || die "$ROOT is the main checkout. Databases belong to linked worktrees only (git worktree add)."
+}
+
+# Physical form of a path that may no longer exist: resolve the deepest directory
+# that does exist, then append the rest.
+physical_missing() {
+  local path="$1" rest='' part
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  while [[ ! -d "$path" ]]; do
+    part="${path##*/}"
+    path="${path%/*}"
+    [[ -n "$path" ]] || path='/'
+    case "$part" in
+      '' | .) ;;
+      ..) return 1 ;;
+      *) rest="/$part$rest" ;;
+    esac
+  done
+  path="$(physical_dir "$path")" || return 1
+  printf '%s%s' "${path%/}" "$rest"
+}
+
+# For clean: $1 must be the worktree root itself, or a path that is gone. A directory
+# *inside* a worktree is never taken to mean that worktree, because this deletes data.
+resolve_for_clean() {
+  local path="$1" top=''
+  reject_newline "$PWD/$path"
+  [[ "$path" == /* ]] || path="./$path"
+  if [[ -d "$path" ]]; then
+    ROOT="$(physical_dir "$path")" || die "cannot open $1."
+    top="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)" || top=''
+    [[ -z "$top" ]] || top="$(physical_dir "$top")" || die "cannot open the worktree of $1."
+    if [[ "$top" == "$ROOT" ]]; then
+      COMMON="$(common_dir_of "$ROOT")" || die "cannot find the repository of $ROOT."
+      is_linked || die "$ROOT is the main checkout. Refusing to clean it."
+      return 0
+    fi
+  else
+    ROOT="$(physical_missing "$path")" || die "cannot resolve path: $1"
+  fi
+  reject_newline "$ROOT"
+  COMMON="$(common_dir_of . 2>/dev/null)" ||
+    die "$1 is not a worktree. To clean a removed worktree, run this from inside its repository."
+}
+
+# A random ID per clone. It is part of every name, so two clones that share a server
+# (even at the same path on two machines) never share a database.
+read_repo_id() {
+  local file="$COMMON/worktree-db/id"
+  [[ -f "$file" ]] || return 1
+  REPO_ID="$(cat "$file")" || die "cannot read $file."
+  [[ "$REPO_ID" =~ ^[0-9a-f]{32}$ ]] || die "$file is damaged. Expected 32 hex digits."
+}
+
+ensure_repo_id() {
+  local dir="$COMMON/worktree-db" tmp
+  read_repo_id && return 0
+  mkdir -p "$dir" || die "cannot create $dir."
+  tmp="$(mktemp "$dir/id.XXXXXX")" || die "cannot write to $dir."
+  od -An -v -N16 -tx1 /dev/urandom | tr -d ' \n' > "$tmp" || die 'cannot read /dev/urandom.'
+  chmod 644 "$tmp"
+  # ln is atomic and fails if another process was first; then we use its ID.
+  ln "$tmp" "$dir/id" 2>/dev/null || true
+  rm -f "${tmp:?}"
+  read_repo_id || die "cannot create $dir/id (the file system must support hard links)."
+}
+
+# THE naming function. Every command and both backends use it.
+#   wt_<slug, up to 32>_<repo tag, 8>_<hash of repo ID and physical path, 16>
+# At most 61 bytes. Postgres truncates identifiers after 63.
+set_name() {
+  local slug hash
+  slug="$(printf '%s' "${ROOT##*/}" | tr -cs 'A-Za-z0-9' '_' | tr '[:upper:]' '[:lower:]')"
+  slug="${slug#_}"
+  slug="${slug:0:32}"
+  slug="${slug%_}"
+  hash="$(printf '%s\n%s' "$REPO_ID" "$ROOT" | git -C "$COMMON" hash-object --stdin)" || die 'git hash-object failed.'
+  NAME="wt_${slug:-worktree}_${REPO_ID:0:8}_${hash:0:16}"
+}
+
+# ---------------------------------------------------------------- env file
+
+ENV_FILE=''
+
+add_exclude() {
+  local file="$COMMON/info/exclude"
+  mkdir -p "$COMMON/info" || die "cannot create $COMMON/info."
+  if ! grep -qxF "$ENV_FILE" "$file" 2>/dev/null; then
+    if [[ -s "$file" && -n "$(tail -c 1 "$file")" ]]; then printf '\n' >> "$file"; fi
+    printf '%s\n' "$ENV_FILE" >> "$file" || die "cannot write $file."
+  fi
+}
+
+# noclobber: never follow a symlink or replace a file that appeared meanwhile.
+# Status 4 means that we made the file but could not fill it.
+write_env_file() {
+  (
+    umask 077
+    set -C
+    { printf 'DATABASE_URL=%s\n' "$1" || exit 4; } > "$ROOT/$ENV_FILE"
+  )
+}
+
+remove_env_file() { rm -f "${ROOT:?}/${ENV_FILE:?}"; }
+
+# The file must hold exactly one DATABASE_URL, and it must be the expected one.
+env_file_matches() {
+  local file="$ROOT/$ENV_FILE" lines
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  lines="$(grep -E '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL[[:space:]]*=' "$file")" || return 1
+  [[ "$lines" == "DATABASE_URL=$1" ]]
+}
+
+# ---------------------------------------------------------------- backend: postgres
+
+PG_HOST='' PG_PORT='' PG_TEMPLATE='' PG_URL_BASE='' MARKER=''
+
+# :'x' and :"x" are psql variables. psql quotes the values.
+SQL_STATE="SELECT CASE WHEN c IS NULL THEN 'unmarked' WHEN c = :'marker' THEN 'ours' ELSE 'foreign' END
+FROM (SELECT shobj_description(oid, 'pg_database') AS c FROM pg_database WHERE datname = :'db') s;"
+SQL_CAN_BE_SUPERUSER="SELECT bool_or(rolsuper) FROM pg_roles WHERE pg_has_role(current_user, oid, 'MEMBER');"
+SQL_MARK="COMMENT ON DATABASE :\"db\" IS :'marker';"
+SQL_INVENTORY="SELECT datname, substr(c, length(:'prefix') + 1)
+FROM (SELECT datname, shobj_description(oid, 'pg_database') AS c FROM pg_database) s
+WHERE left(c, length(:'prefix')) = :'prefix' ORDER BY datname;"
+
+postgres_setup() {
+  local host
+  [[ -n "${PGUSER:-}" ]] ||
+    die 'PGUSER is not set. Set it to a non-superuser role with CREATEDB that owns the template database.'
+  need psql
+  need createdb
+  need dropdb
+  PG_HOST="${PGHOST:-127.0.0.1}"
+  PG_PORT="${PGPORT:-5432}"
+  PG_TEMPLATE="${PG_TEMPLATE_DB:-app_template}"
+  [[ "$PG_PORT" =~ ^[0-9]+$ ]] || die "PGPORT must be one number, not '$PG_PORT'."
+  case "$PG_HOST" in
+    *,* | @*) die "PGHOST must be one host name, address or socket directory, not '$PG_HOST'." ;;
+    *:*) # IPv6 needs brackets in a URL
+      [[ "$PG_HOST" =~ ^[0-9A-Fa-f:.]+$ ]] || die "PGHOST is not a valid address: '$PG_HOST'."
+      host="[$PG_HOST]" ;;
+    *) host="$(urlencode "$PG_HOST")" ;;
+  esac
+  PG_URL_BASE="postgresql://$(urlencode "$PGUSER")@$host:$PG_PORT"
+}
+
+pg_psql() { # <database> <sql> [psql options]
+  local db="$1" sql="$2"
+  shift 2
+  psql -X -w -q -At -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" -U "$PGUSER" -d "$db" "$@" <<< "$sql"
+}
+
+pg_set_marker() { MARKER="$MARKER_PREFIX repo=$REPO_ID path=$(urlencode "$ROOT" path)"; }
+
+# Prints absent, ours, unmarked or foreign for $NAME.
+postgres_state() {
+  local state
+  pg_set_marker
+  state="$(pg_psql "$MAINTENANCE_DB" "$SQL_STATE" -v db="$NAME" -v marker="$MARKER")" || return 1
+  printf '%s' "${state:-absent}"
+}
+
+postgres_preflight() {
+  local super
+  super="$(pg_psql "$MAINTENANCE_DB" "$SQL_CAN_BE_SUPERUSER")" ||
+    die "cannot query Postgres at $PG_HOST:$PG_PORT as $PGUSER."
+  if [[ "$super" != f && "${WORKTREE_DB_ALLOW_SUPERUSER:-}" != 1 ]]; then
+    die "role $PGUSER is a superuser, or can become one. An agent with this URL could read and change the whole server. Use a plain role, or set WORKTREE_DB_ALLOW_SUPERUSER=1 to accept that."
+  fi
+}
+
+postgres_create() {
+  createdb -w -h "$PG_HOST" -p "$PG_PORT" -U "$PGUSER" --maintenance-db="$MAINTENANCE_DB" -T "$PG_TEMPLATE" "$NAME" && return 0
+  warn "could not copy template database '$PG_TEMPLATE'. The copy fails while anything is connected to the template."
+  return 1
+}
+
+postgres_finish() { # mark the new database as ours, then set URL
+  pg_set_marker
+  pg_psql "$MAINTENANCE_DB" "$SQL_MARK" -v db="$NAME" -v marker="$MARKER" || return 1
+  postgres_url
+}
+
+postgres_url() { URL="$PG_URL_BASE/$NAME"; }
+
+postgres_delete() {
+  dropdb -w -h "$PG_HOST" -p "$PG_PORT" -U "$PGUSER" --maintenance-db="$MAINTENANCE_DB" "$NAME"
+}
+
+postgres_delete_hint() {
+  printf 'dropdb -h %q -p %q -U %q %q' "$PG_HOST" "$PG_PORT" "$PGUSER" "$NAME"
+}
+
+postgres_reachable() {
+  [[ "$(pg_psql "$NAME" 'SELECT current_database();')" == "$NAME" ]]
+}
+
+# Prints "<name> <encoded path>" for each database of this clone.
+postgres_inventory() {
+  pg_psql "$MAINTENANCE_DB" "$SQL_INVENTORY" -F ' ' -v prefix="$MARKER_PREFIX repo=$REPO_ID path="
+}
+
+# ---------------------------------------------------------------- backend: neon
+
+neon_setup() {
+  [[ -n "${NEON_PROJECT_ID:-}" ]] || die 'NEON_PROJECT_ID is not set.'
+  need neon
+}
+
+# All branch names. "Not found" must not be confused with "the request failed", and
+# `neon branches get` fails for both, so read the list instead.
+neon_names() {
+  local json names
+  json="$(neon branches list --project-id "$NEON_PROJECT_ID" --output json)" || return 1
+  names="$(printf '%s' "$json" | tr -d '\n' | grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]*"' |
+    sed -E 's/^"name"[[:space:]]*:[[:space:]]*"(.*)"$/\1/')" || names=''
+  if [[ -z "$names" ]]; then # a project always has at least one branch
+    warn "could not read branch names from 'neon branches list --output json'."
+    return 1
+  fi
+  printf '%s\n' "$names"
+}
+
+neon_state() {
+  local names
+  names="$(neon_names)" || return 1
+  if grep -qxF "$NAME" <<< "$names"; then printf 'ours'; else printf 'absent'; fi
+}
+
+neon_preflight() { :; }
+
+neon_create() {
+  local expires args
+  expires="$(date -u -d '+7 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+7d +%Y-%m-%dT%H:%M:%SZ)" || return 1
+  args=(--name "$NAME" --project-id "$NEON_PROJECT_ID" --expires-at "$expires")
+  [[ -z "${NEON_PARENT_BRANCH:-}" ]] || args+=(--parent "$NEON_PARENT_BRANCH")
+  [[ "${NEON_COPY_DATA:-}" == 1 ]] || args+=(--schema-only)
+  # stdout holds a connection string with a password: keep it out of logs and transcripts.
+  neon branches create "${args[@]}" >/dev/null
+}
+
+neon_finish() { neon_url; }
+
+neon_url() {
+  local args re='^postgres(ql)?://[^[:space:]]+$'
+  args=("$NAME" --project-id "$NEON_PROJECT_ID")
+  [[ -z "${NEON_DATABASE_NAME:-}" ]] || args+=(--database-name "$NEON_DATABASE_NAME")
+  [[ -z "${NEON_ROLE_NAME:-}" ]] || args+=(--role-name "$NEON_ROLE_NAME")
+  URL="$(neon connection-string "${args[@]}")" || return 1
+  if [[ ! "$URL" =~ $re ]]; then
+    warn "'neon connection-string' did not return one Postgres URL."
+    return 1
+  fi
+}
+
+neon_delete() { neon branches delete "$NAME" --project-id "$NEON_PROJECT_ID" >/dev/null; }
+
+neon_delete_hint() { printf 'neon branches delete %q --project-id %q' "$NAME" "$NEON_PROJECT_ID"; }
+
+neon_reachable() {
+  local re='^(postgres(ql)?://[^:/@]+):([^@/]*)@(.*)$'
+  need psql
+  # Pass the password in the environment, not in the process list.
+  if [[ "$URL" =~ $re ]]; then
+    PGPASSWORD="$(urldecode "${BASH_REMATCH[3]}")" \
+      psql -X -w -q -At -d "${BASH_REMATCH[1]}@${BASH_REMATCH[4]}" -c 'SELECT 1' >/dev/null
+  else
+    psql -X -w -q -At -d "$URL" -c 'SELECT 1' >/dev/null
+  fi
+}
+
+# Neon branches carry no path, but the repo tag in the name shows which clone made them.
+neon_inventory() {
+  local names name re
+  names="$(neon_names)" || return 1
+  re="^wt_[a-z0-9_]+_${REPO_ID:0:8}_[0-9a-f]{16}\$"
+  while IFS= read -r name; do
+    if [[ "$name" =~ $re ]]; then printf '%s \n' "$name"; fi
+  done <<< "$names"
+}
+
+# ---------------------------------------------------------------- backend choice
+
+BACKEND='' URL=''
+
+use_backend() {
+  case "$1" in
+    postgres) ENV_FILE='.env.localdb' ;;
+    neon) ENV_FILE='.env.neon' ;;
+    *) die "unknown backend '$1'. Expected postgres or neon." ;;
+  esac
+  BACKEND="$1"
+}
+
+select_backend() { # <directory inside the repository>
+  local value="${WORKTREE_DB_BACKEND:-}"
+  [[ -n "$value" ]] || value="$(git -C "$1" config --get worktree-db.backend)" || value=''
+  use_backend "${value:-postgres}"
+}
+
+read_state() {
+  "${BACKEND}_state" || die "cannot read the $BACKEND databases. Nothing was changed."
+}
+
+# ---------------------------------------------------------------- create
+
+CREATED='' ENV_WRITTEN='' COMMITTED='' INTERRUPTED=''
+
+rollback() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [[ -z "$COMMITTED" ]]; then
+    [[ -z "$ENV_WRITTEN" ]] || remove_env_file || warn "could not delete $ROOT/$ENV_FILE."
+    if [[ -n "$CREATED" ]]; then
+      if "${BACKEND}_delete"; then
+        warn "rolled back: deleted $NAME."
+      else
+        warn "ROLLBACK FAILED: $NAME still exists. Delete it with: $("${BACKEND}_delete_hint")"
+      fi
+    fi
+    warn "$ROOT has no usable database. Do not start a worker there."
+    [[ "$status" != 0 ]] || status=1
+  fi
+  exit "$status"
+}
+
+stop_if_interrupted() { [[ -z "$INTERRUPTED" ]] || die 'interrupted.'; }
+
+cmd_create() {
+  local state status=0
+  [[ $# -le 1 ]] || die 'create takes at most one path.'
+  resolve_worktree "${1:-.}"
+  select_backend "$ROOT"
+  "${BACKEND}_setup"
+  "${BACKEND}_preflight"
+  ensure_repo_id
+  set_name
+
+  state="$(read_state)"
+  [[ "$state" == absent ]] ||
+    die "$NAME already exists (stale worktree?). To discard it and its data: worktree-db clean $(printf '%q' "$ROOT"). Then run create again."
+  if [[ -e "$ROOT/$ENV_FILE" || -L "$ROOT/$ENV_FILE" ]]; then
+    die "$ROOT/$ENV_FILE exists, but its database does not. Check what it points to, delete it, and run create again."
+  fi
+  add_exclude
+  git -C "$ROOT" check-ignore -q "$ENV_FILE" ||
+    die "Git would not ignore $ENV_FILE in $ROOT. A .gitignore rule overrides .git/info/exclude."
+
+  trap rollback EXIT
+  trap 'INTERRUPTED=1' INT TERM HUP
+  # The child ignores signals: the server could finish a creation that the client gave up on.
+  if ! (trap '' INT TERM HUP; "${BACKEND}_create"); then
+    # Not rolled back: if it exists now, another process may have created it.
+    state="$("${BACKEND}_state")" || state='unknown'
+    [[ "$state" == absent ]] ||
+      warn "state of $NAME after the failure: $state. If no other process is creating it, delete it with: $("${BACKEND}_delete_hint")"
+    die "could not create $NAME."
+  fi
+  CREATED=1
+  stop_if_interrupted
+  "${BACKEND}_finish" || die "could not finish setting up $NAME."
+  stop_if_interrupted
+  write_env_file "$URL" || status=$?
+  if [[ "$status" != 0 ]]; then
+    [[ "$status" != 4 ]] || ENV_WRITTEN=1
+    die "could not write $ROOT/$ENV_FILE."
+  fi
+  ENV_WRITTEN=1
+  stop_if_interrupted
+  COMMITTED=1
+  say "created $NAME and wrote $ROOT/$ENV_FILE"
+}
+
+# ---------------------------------------------------------------- check, list, clean
+
+cmd_check() {
+  local state
+  [[ $# -le 1 ]] || die 'check takes at most one path.'
+  resolve_worktree "${1:-.}"
+  select_backend "$ROOT"
+  "${BACKEND}_setup"
+  read_repo_id || die 'no database was ever created in this repository.'
+  set_name
+  [[ -f "$ROOT/$ENV_FILE" ]] || die "$ROOT/$ENV_FILE is missing."
+  state="$(read_state)"
+  [[ "$state" == ours ]] || die "database $NAME for $ROOT is not usable: $state."
+  "${BACKEND}_url" || die "cannot determine the URL of $NAME."
+  env_file_matches "$URL" || die "$ROOT/$ENV_FILE does not hold the expected DATABASE_URL for $NAME."
+  "${BACKEND}_reachable" || die "cannot connect to $NAME."
+  say "ok: $NAME"
+}
+
+cmd_list() {
+  local worktrees line first=1 inventory seen=' ' name path state note
+  [[ $# == 0 ]] || die 'list takes no arguments.'
+  COMMON="$(common_dir_of .)" || die 'not inside a Git repository.'
+  select_backend .
+  "${BACKEND}_setup"
+  ensure_repo_id
+  inventory="$("${BACKEND}_inventory")" || die "cannot read the $BACKEND databases."
+  worktrees="$(git worktree list --porcelain)" || die 'git worktree list failed.'
+  while IFS= read -r line; do
+    [[ "$line" == 'worktree '* ]] || continue
+    if [[ -n "$first" ]]; then first=''; continue; fi # Git lists the main checkout first
+    path="${line#worktree }"
+    ROOT="$(physical_missing "$path")" || ROOT="$path"
+    set_name
+    [[ -d "$ROOT" ]] || continue # deleted but not pruned: reported below if it has a database
+    state='missing' note=$'\tno database'
+    if [[ $'\n'"$inventory" == *$'\n'"$NAME "* ]]; then
+      if [[ -f "$ROOT/$ENV_FILE" ]]; then state='ok' note=''; else note=$'\t'"no $ENV_FILE"; fi
+    fi
+    seen="$seen$NAME "
+    printf '%s\t%s\t%s%s\n' "$state" "$NAME" "$ROOT" "$note"
+  done <<< "$worktrees"
+  while IFS=' ' read -r name path; do
+    [[ -n "$name" && "$seen" != *" $name "* ]] || continue
+    if [[ -n "$path" ]]; then path="$(urldecode "$path")"; else path='(path unknown)'; fi
+    printf 'orphan\t%s\t%s\n' "$name" "$path"
+  done <<< "$inventory"
+}
+
+cmd_clean() {
+  local state
+  [[ $# == 1 && -n "$1" ]] || die 'clean needs exactly one path.'
+  resolve_for_clean "$1"
+  select_backend "$COMMON"
+  "${BACKEND}_setup"
+  read_repo_id || die 'nothing to clean: no database was ever created in this repository.'
+  set_name
+  state="$(read_state)"
+  case "$state" in
+    ours) ;;
+    absent) die "nothing matched $ROOT: $BACKEND has no $NAME. Check the path (worktree-db list), the backend and the server settings. Nothing was deleted." ;;
+    *) die "$NAME exists, but its comment does not say that it belongs to $ROOT ($state). Refusing to delete it. If you are sure: $("${BACKEND}_delete_hint")" ;;
+  esac
+  "${BACKEND}_delete" || die "could not delete $NAME. Is something still connected to it?"
+  remove_env_file || die "deleted $NAME, but could not delete $ROOT/$ENV_FILE."
+  say "deleted $NAME"
+}
+
+# ---------------------------------------------------------------- install
+
+hook_text() {
+  cat <<'HOOK'
+#!/usr/bin/env bash
+# worktree-db post-checkout hook v1. Installed by `worktree-db install`.
+set -eu
+# Git passes an all-zero previous HEAD for a new worktree, and for a fresh clone.
+case "${1:-}" in '' | *[!0]*) exit 0 ;; esac
+git_dir="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+[ "$git_dir" != "$common_dir" ] || exit 0
+if ! command -v worktree-db >/dev/null 2>&1; then
+  echo "error: worktree-db is not on PATH. This worktree has NO database. Do not start a worker here." >&2
+  exit 1
+fi
+# Leaving an unborn branch also gives an all-zero previous HEAD: keep a working database.
+if worktree-db check . >/dev/null 2>&1; then exit 0; fi
+worktree-db create .
+HOOK
+}
+
+merge_help() { # <hook path>
+  printf "worktree-db: error: %s already exists. It was not changed.\n" "$1" >&2
+  cat >&2 <<'HELP'
+To merge by hand, put these lines in that hook, before any 'exit' and any 'exec':
+
+  case "${1:-}" in
+    '' | *[!0]*) ;;
+    *) if [ "$(cd "$(git rev-parse --git-dir)" && pwd -P)" != "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" ]; then
+         worktree-db check . >/dev/null 2>&1 || worktree-db create . || exit 1
+       fi ;;
+  esac
+
+They need a POSIX shell. Make sure that the hook is executable.
+Then choose the backend if it is not postgres: git config worktree-db.backend neon
+HELP
+}
+
+cmd_install() {
+  local backend='' base configured dir hook relative=''
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --backend) [[ $# -ge 2 ]] || die '--backend needs a value.'; backend="$2"; shift 2 ;;
+      --backend=*) backend="${1#--backend=}"; shift ;;
+      *) die "unknown option for install: $1" ;;
+    esac
+  done
+  COMMON="$(common_dir_of .)" || die 'not inside a Git repository.'
+  if [[ -n "$backend" ]]; then use_backend "$backend"; else select_backend .; fi
+
+  # Git resolves a relative core.hooksPath in the directory where the hook runs.
+  base="$(git rev-parse --show-toplevel 2>/dev/null)" || base="$COMMON"
+  cd "$base"
+  configured="$(git config --type=path --get core.hooksPath)" || configured=''
+  if [[ -n "$configured" ]]; then
+    git config --local --get core.hooksPath >/dev/null ||
+      git config --worktree --get core.hooksPath >/dev/null 2>&1 ||
+      die "core.hooksPath ($configured) comes from your global or system Git config. A hook there would run for every repository. Set core.hooksPath in this repository first, or run 'worktree-db create' by hand after 'git worktree add'."
+    dir="$configured"
+    [[ "$dir" == /* ]] || relative=1
+  else
+    dir="$COMMON/hooks"
+  fi
+  hook="$dir/post-checkout"
+  if [[ -n "$relative" ]] && git check-ignore -q "$hook" 2>/dev/null; then
+    die "core.hooksPath is '$configured', which Git ignores, so a new worktree would not contain the hook (Husky works like this). Set core.hooksPath to an absolute path, or run 'worktree-db create' by hand after 'git worktree add'."
+  fi
+
+  if [[ -e "$hook" || -L "$hook" ]]; then
+    if [[ ! -f "$hook" || "$(cat "$hook")" != "$(hook_text)" ]]; then
+      merge_help "$hook"
+      exit 1
+    fi
+    [[ -x "$hook" ]] || chmod +x "$hook" || die "cannot make $hook executable."
+    say "the hook is already installed: $hook"
+  else
+    mkdir -p "$dir" || die "cannot create $dir."
+    (set -C; hook_text > "$hook") || die "could not write $hook."
+    chmod +x "$hook" || die "cannot make $hook executable."
+    say "installed $hook"
+  fi
+  [[ -z "$backend" ]] || git config worktree-db.backend "$backend" || die 'cannot save the backend.'
+  ensure_repo_id
+  add_exclude
+  say "backend: $BACKEND"
+  if [[ -n "$relative" ]]; then
+    warn "core.hooksPath is relative ('$configured'). COMMIT $hook, or new worktrees will not contain it and will get no database."
+  fi
+  command -v worktree-db >/dev/null 2>&1 ||
+    warn 'worktree-db is not on PATH yet. The hook will fail until it is.'
+}
+
+# ---------------------------------------------------------------- main
+
+main() {
+  local command="${1:-}"
+  [[ $# -eq 0 ]] || shift
+  case "$command" in
+    install | create | check | list | clean) need git; "cmd_$command" "$@" ;;
+    help | --help | -h) usage ;;
+    --version | version) printf 'worktree-db %s\n' "$VERSION" ;;
+    '') usage >&2; exit 2 ;;
+    *) usage >&2; die "unknown command '$command'." ;;
+  esac
+}
+
+main "$@"
