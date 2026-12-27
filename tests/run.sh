@@ -29,9 +29,10 @@ finish() {
   local status=$? db
   set +e
   # Also covers what a deliberately broken tool leaves behind (tests/mutate.py).
-  admin_sql "SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = datdba
-    WHERE rolname IN ('$agent', '$sneaky', '$odd') OR shobj_description(d.oid, 'pg_database') LIKE '%path=$work/%'" |
-    while read -r db; do admin_sql "DROP DATABASE \"$db\" WITH (FORCE)"; done
+  psql -X -w -q -At -U "$admin" -d postgres <<SQL
+SELECT format('DROP DATABASE %I WITH (FORCE)', datname) FROM pg_database d JOIN pg_roles r ON r.oid = datdba
+WHERE rolname IN ('$agent', '$sneaky', '$odd') OR shobj_description(d.oid, 'pg_database') LIKE '%path=$work/%' \gexec
+SQL
   for db in "$agent" "$sneaky" "$odd"; do admin_sql "DROP ROLE IF EXISTS \"$db\"" 2>/dev/null; done
   rm -rf "${work:?}"
   exit "$status"
