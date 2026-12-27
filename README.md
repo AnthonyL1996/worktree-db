@@ -168,7 +168,7 @@ tests/mutate.py    # breaks the tool on purpose and expects a red suite each tim
 ### What is not tested
 
 - **Neon has never been run live.** The stub follows the documented CLI commands. It cannot show that the real service behaves the same way.
-- macOS and its Bash 3.2. The script avoids newer Bash features, and CI has a macOS job, but that job has not run yet.
+- Apple Silicon Macs. The full suite runs in CI on macOS 15 with its own Bash 3.2, but on an Intel machine.
 - Postgres versions other than 16, SSL connections, IPv6 and Windows.
 
 ## Licence

@@ -55,4 +55,5 @@ jobs:
           create-args: postgresql=16
           condarc: |
             channels: [conda-forge]
+      - run: PATH="/bin:$PATH" bash --version | grep 'version 3\.2'
       - run: PATH="/bin:$MAMBA_ROOT_PREFIX/envs/pg/bin:$PATH" PG_BINDIR="$MAMBA_ROOT_PREFIX/envs/pg/bin" tests/run.sh
