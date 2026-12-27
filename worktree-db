@@ -26,6 +26,7 @@ usage:
   worktree-db check [path]     exit 0 only if its env file and database are both usable
   worktree-db list             show this repository's worktrees and their databases
   worktree-db clean <path>     delete that worktree's database and env file
+                               (exit code 3: there was nothing to delete)
   worktree-db help | --version
 
 path defaults to the current directory. The backend comes from WORKTREE_DB_BACKEND,
@@ -34,9 +35,30 @@ postgres needs PGUSER. neon needs NEON_PROJECT_ID. See README.md for all setting
 USAGE
 }
 
-say() { printf 'worktree-db: %s\n' "$*"; }
-warn() { printf 'worktree-db: %s\n' "$*" >&2; }
-die() { printf 'worktree-db: error: %s\n' "$*" >&2; exit 1; }
+# Paths can hold terminal escapes and tabs. Print control characters (also the two-byte
+# C1 ones of UTF-8) as \xNN, so that a path can neither drive the terminal nor fake a row.
+printable() {
+  local text="$1" hex h
+  case "$text" in
+    *[[:cntrl:]]* | *$'\302'[$'\200'-$'\237']*) ;;
+    *) printf '%s' "$text"; return 0 ;;
+  esac
+  hex="$(printf '%s' "$text" | od -An -v -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')"
+  while [[ -n "$hex" ]]; do
+    h="${hex:0:2}"
+    # shellcheck disable=SC2059 # the last escape is built from two hex digits
+    case "$hex" in
+      C2[89]*) printf '\\xC2\\x%s' "${hex:2:2}"; hex="${hex:4}"; continue ;;
+      [01]* | 7F*) printf '\\x%s' "$h" ;;
+      *) printf "\\x$h" ;;
+    esac
+    hex="${hex:2}"
+  done
+}
+
+say() { printf 'worktree-db: %s\n' "$(printable "$*")"; }
+warn() { say "$*" >&2; }
+die() { warn "error: $*"; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not on PATH."; }
 
 # ---------------------------------------------------------------- text helpers
@@ -58,7 +80,23 @@ urlencode() {
   done
 }
 
-urldecode() { printf '%b' "${1//%/\\x}"; }
+# Decodes %XX pairs only. Other text, backslashes included, stays as it is.
+urldecode() {
+  local rest="$1" hex
+  while [[ "$rest" == *%* ]]; do
+    printf '%s' "${rest%%\%*}"
+    rest="${rest#*%}"
+    hex="${rest:0:2}"
+    if [[ "$hex" =~ ^[0-9A-Fa-f][0-9A-Fa-f]$ ]]; then
+      # shellcheck disable=SC2059 # the escape is built from two hex digits
+      printf "\\x$hex"
+      rest="${rest:2}"
+    else
+      printf '%%'
+    fi
+  done
+  printf '%s' "$rest"
+}
 
 # ---------------------------------------------------------------- repository and path
 
@@ -144,8 +182,10 @@ resolve_for_clean() {
     die "$1 is not a worktree. To clean a removed worktree, run this from inside its repository."
 }
 
-# A random ID per clone. It is part of every name, so two clones that share a server
-# (even at the same path on two machines) never share a database.
+# A random ID per clone. It is part of every name, so that two clones on one server do
+# not share a database, even at the same path on two machines. This does not hold for a
+# clone made by copying the .git directory (cp -a, a backup, a disk image): the ID is
+# copied too, and then only the path tells them apart. README.md says what to do.
 read_repo_id() {
   local file="$COMMON/worktree-db/id"
   [[ -f "$file" ]] || return 1
@@ -192,7 +232,7 @@ add_exclude() {
   fi
 }
 
-# noclobber: never follow a symlink or replace a file that appeared meanwhile.
+# noclobber: never replace a file that appeared meanwhile, nor write to it through a symlink.
 # Status 4 means that we made the file but could not fill it.
 write_env_file() {
   (
@@ -219,11 +259,18 @@ PG_HOST='' PG_PORT='' PG_TEMPLATE='' PG_URL_BASE='' MARKER=''
 # :'x' and :"x" are psql variables. psql quotes the values.
 SQL_STATE="SELECT CASE WHEN c IS NULL THEN 'unmarked' WHEN c = :'marker' THEN 'ours' ELSE 'foreign' END
 FROM (SELECT shobj_description(oid, 'pg_database') AS c FROM pg_database WHERE datname = :'db') s;"
-SQL_CAN_BE_SUPERUSER="SELECT bool_or(rolsuper) FROM pg_roles WHERE pg_has_role(current_user, oid, 'MEMBER');"
+# The three built-in roles can run programs or use files as the server's own user, which
+# is enough to become superuser. MEMBER covers direct and inherited membership.
+SQL_CAN_BE_SUPERUSER="SELECT bool_or(rolsuper OR rolname IN
+  ('pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files'))
+FROM pg_roles WHERE pg_has_role(current_user, oid, 'MEMBER');"
 SQL_MARK="COMMENT ON DATABASE :\"db\" IS :'marker';"
-SQL_INVENTORY="SELECT datname, substr(c, length(:'prefix') + 1)
+# Whoever owns a database can write any comment on it. Pass on only what this tool could
+# have written: anything else could add rows to our output.
+SQL_INVENTORY="SELECT datname, CASE WHEN substr(c, length(:'prefix') + 1) ~ '^(/|[A-Za-z0-9._~-]|%[0-9A-F]{2})+$'
+  THEN substr(c, length(:'prefix') + 1) ELSE '' END
 FROM (SELECT datname, shobj_description(oid, 'pg_database') AS c FROM pg_database) s
-WHERE left(c, length(:'prefix')) = :'prefix' ORDER BY datname;"
+WHERE left(c, length(:'prefix')) = :'prefix' AND datname ~ '^wt_[a-z0-9_]+$' ORDER BY datname;"
 
 postgres_setup() {
   local host
@@ -267,7 +314,7 @@ postgres_preflight() {
   super="$(pg_psql "$MAINTENANCE_DB" "$SQL_CAN_BE_SUPERUSER")" ||
     die "cannot query Postgres at $PG_HOST:$PG_PORT as $PGUSER."
   if [[ "$super" != f && "${WORKTREE_DB_ALLOW_SUPERUSER:-}" != 1 ]]; then
-    die "role $PGUSER is a superuser, or can become one. An agent with this URL could read and change the whole server. Use a plain role, or set WORKTREE_DB_ALLOW_SUPERUSER=1 to accept that."
+    die "role $PGUSER is a superuser, or can act as one (it may belong to a superuser role, pg_execute_server_program, pg_write_server_files or pg_read_server_files). An agent with this URL could read and change the whole server. Use a plain role, or set WORKTREE_DB_ALLOW_SUPERUSER=1 to accept that."
   fi
 }
 
@@ -514,13 +561,24 @@ cmd_list() {
       if [[ -f "$ROOT/$ENV_FILE" ]]; then state='ok' note=''; else note=$'\t'"no $ENV_FILE"; fi
     fi
     seen="$seen$NAME "
-    printf '%s\t%s\t%s%s\n' "$state" "$NAME" "$ROOT" "$note"
+    printf '%s\t%s\t%s%s\n' "$state" "$NAME" "$(printable "$ROOT")" "$note"
   done <<< "$worktrees"
   while IFS=' ' read -r name path; do
     [[ -n "$name" && "$seen" != *" $name "* ]] || continue
-    if [[ -n "$path" ]]; then path="$(urldecode "$path")"; else path='(path unknown)'; fi
+    ROOT="$(urldecode "$path")"
+    set_name # the comment is only a claim: believe the path if it leads to this name
+    if [[ -n "$path" && "$NAME" == "$name" ]]; then path="$(printable "$ROOT")"; else path='(path unknown)'; fi
     printf 'orphan\t%s\t%s\n' "$name" "$path"
   done <<< "$inventory"
+}
+
+# Exit code 3 means only this: there is no database and no env file for that path.
+nothing_matched() { # <reason>
+  if [[ -e "$ROOT/$ENV_FILE" || -L "$ROOT/$ENV_FILE" ]]; then
+    die "$1, but $ROOT/$ENV_FILE still exists. Check the backend and the server settings. If the database is really gone, delete that file. Nothing was deleted."
+  fi
+  warn "error: nothing matched $ROOT: $1. Check the path (worktree-db list), the backend and the server settings. Nothing was deleted."
+  exit 3
 }
 
 cmd_clean() {
@@ -529,12 +587,12 @@ cmd_clean() {
   resolve_for_clean "$1"
   select_backend "$COMMON"
   "${BACKEND}_setup"
-  read_repo_id || die 'nothing to clean: no database was ever created in this repository.'
+  read_repo_id || nothing_matched 'no database was ever created in this repository'
   set_name
   state="$(read_state)"
   case "$state" in
     ours) ;;
-    absent) die "nothing matched $ROOT: $BACKEND has no $NAME. Check the path (worktree-db list), the backend and the server settings. Nothing was deleted." ;;
+    absent) nothing_matched "$BACKEND has no $NAME" ;;
     *) die "$NAME exists, but its comment does not say that it belongs to $ROOT ($state). Refusing to delete it. If you are sure: $("${BACKEND}_delete_hint")" ;;
   esac
   "${BACKEND}_delete" || die "could not delete $NAME. Is something still connected to it?"
@@ -565,7 +623,7 @@ HOOK
 }
 
 merge_help() { # <hook path>
-  printf "worktree-db: error: %s already exists. It was not changed.\n" "$1" >&2
+  printf "worktree-db: error: %s already exists. It was not changed.\n" "$(printable "$1")" >&2
   cat >&2 <<'HELP'
 To merge by hand, put these lines in that hook, before any 'exit' and any 'exec':
 

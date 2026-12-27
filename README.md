@@ -69,13 +69,17 @@ The URL goes to `.env.neon`. `check` also needs `psql`.
 | `worktree-db create [path]` | Creates the database for a linked worktree. Default: the current one. |
 | `worktree-db check [path]` | Exits with 0 only if the env file holds the expected URL and the database accepts a connection. |
 | `worktree-db list` | One tab-separated line per worktree: state, name, path, note. |
-| `worktree-db clean <path>` | Deletes the database and env file of that worktree. Fails if nothing matched. |
+| `worktree-db clean <path>` | Deletes the database and env file of that worktree. Fails with exit code 3, and only then 3, if there is neither a database nor an env file for that path. |
 
 States in `list`:
 
 - `ok`: the database and an env file exist. `list` does not connect or compare the URL. Use `check` for that.
 - `missing`: the database or the env file is missing. The note says which.
-- `orphan`: a database made by this clone whose worktree is gone. Neon cannot show its path.
+- `orphan`: a database made by this clone whose worktree is gone. The path is unknown on Neon, and on Postgres if someone changed the comment.
+
+Control characters in paths are printed as `\xNN`.
+
+`clean` exits with 1 for every other failure. That includes a missing database whose env file still exists, because the server settings may be wrong. If the worktree is gone too, the tool cannot tell wrong settings from "already cleaned", and you get 3.
 
 `list` shows what is on the server that your settings point to now.
 
@@ -99,7 +103,8 @@ The Postgres URL holds no password and no SSL options. Your application must get
 
 - A random ID in `.git/worktree-db/id` identifies the clone.
 - The name comes from that ID and the physical path of the worktree: `wt_<directory name>_<clone>_<hash>`, at most 61 characters. All commands use the same function.
-- Two clones therefore never share a database, even at the same path on two machines that use one server.
+- Two clones made with `git clone` therefore do not share a database, even at the same path on two machines that use one server.
+- **A copy of the `.git` directory has the same ID** (`cp -a`, a restored backup, a container or disk image). Then only the path tells the copies apart: at the same path on one server they share a name, and `list` in one shows databases of the other as orphans. If you keep both, run `rm .git/worktree-db/id` in the new copy before you use it. It gets a new ID on the next `create`. If the copy replaces the original, keep the ID.
 - Each Postgres database also carries a comment with the clone ID and path. `clean` deletes nothing unless that comment matches. Neon has no comment, so there the name decides.
 
 If you delete a clone, its databases stay behind and no other clone can list them. Find them with:
@@ -137,7 +142,9 @@ SELECT datname, shobj_description(oid, 'pg_database') FROM pg_database WHERE dat
 
 - This separates workers from each other's **mistakes**. It is not a security boundary.
 - An agent role can reach and drop every database that it owns, including those of other workers and the template. Use a separate server or container per worker if you do not trust them.
-- The tool refuses a role that is a superuser or can become one.
+- The tool refuses a role that is a superuser or belongs to one. It also refuses `pg_execute_server_program`, `pg_write_server_files` and `pg_read_server_files`, direct or inherited: they reach the server's own files or programs.
+- This is not a full audit. For example, on Postgres 15 and older, do not give the role `CREATEROLE`: it could grant itself those roles.
+- The comment on a database is a claim by whoever owns it. `list` shows its path only if it fits the name.
 - The worker can read its env file. The file has mode 0600 and is listed in `.git/info/exclude`. A Neon URL contains a password.
 - By default, the Neon CLI picks the role. That is `neondb_owner` if there are several. Set `NEON_ROLE_NAME` to use one with fewer rights.
 

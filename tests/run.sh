@@ -62,7 +62,6 @@ must_fail() {
   [[ "$out" == *"$want"* ]] || fail "expected '$want' in: $out"
 }
 databases() { admin_sql "SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = datdba WHERE rolname = '$agent' AND datname <> '$template' AND shobj_description(d.oid, 'pg_database') LIKE '%path=$T/%' ORDER BY 1"; }
-all_databases() { admin_sql "SELECT datname FROM pg_database WHERE datname LIKE 'wt\\_%' ORDER BY 1"; }
 url_of() { sed -n 's/^DATABASE_URL=//p' "$1/${2:-.env.localdb}"; }
 db_of() { local url; url="$(url_of "$1")"; printf '%s' "${url##*/}"; }
 exists() { [[ "$(admin_sql "SELECT count(*) FROM pg_database WHERE datname = '$1'")" == 1 ]]; }
@@ -82,6 +81,20 @@ plain_worktree() { # repository without a hook, plus a worktree at $T/wt
   new_repo "$T/repo"
   cd "$T/repo"
   git worktree add -q "$T/wt" -b wt
+}
+# The name that the tool gives the database of $T/wt. Tests of failed runs look for exactly
+# this one, because other clones may use the same server at the same time.
+name_of_wt() {
+  quiet worktree-db create "$T/wt"
+  db_of "$T/wt"
+  quiet worktree-db clean "$T/wt"
+}
+# must_exit <status> <text> <command...>
+must_exit() {
+  local want="$1" text="$2" out status=0
+  shift 2
+  out="$("$@" 2>&1)" || status=$?
+  [[ "$status" == "$want" && "$out" == *"$text"* ]] || fail "expected status $want and '$text', got $status: $out"
 }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
@@ -127,6 +140,10 @@ test_hook_ignores_other_checkouts() {
   quiet git -C "$T/wt" checkout -f b
   quiet worktree-db check "$T/wt"
   [[ "$(databases | grep -c .)" == 1 ]] || fail 'a plain checkout or clone created a database'
+  quiet worktree-db clean "$T/wt"
+  quiet git -C "$T/wt" switch -c d
+  quiet git -C "$T/wt" checkout a
+  [[ -z "$(databases)" ]] || fail 'the hook ran for a checkout in an existing worktree'
 }
 
 test_bare_repository() {
@@ -232,6 +249,18 @@ test_refuses_superuser() {
   export PGUSER="$sneaky"
   must_fail 'is a superuser, or can' worktree-db create "$T/wt"
   admin_sql "DROP ROLE $sneaky"
+  # These built-in roles can take over the server without being a superuser.
+  local role
+  for role in pg_execute_server_program pg_write_server_files pg_read_server_files; do
+    admin_sql "GRANT $role TO $agent" # direct
+    PGUSER="$agent" must_fail 'is a superuser, or can' worktree-db create "$T/wt"
+    PGUSER="$agent" WORKTREE_DB_ALLOW_SUPERUSER=1 quiet worktree-db create "$T/wt"
+    PGUSER="$agent" quiet worktree-db clean "$T/wt"
+    admin_sql "REVOKE $role FROM $agent"
+    admin_sql "CREATE ROLE $sneaky; GRANT $role TO $sneaky; GRANT $sneaky TO $agent" # through another role
+    PGUSER="$agent" must_fail 'is a superuser, or can' worktree-db create "$T/wt"
+    admin_sql "DROP ROLE $sneaky"
+  done
   export PGUSER="$admin"
   WORKTREE_DB_ALLOW_SUPERUSER=1 quiet worktree-db create "$T/wt"
   quiet worktree-db clean "$T/wt"
@@ -314,40 +343,81 @@ shim() { # <program> <script body; $real is the real program>
 }
 
 test_rolls_back_when_the_env_file_cannot_be_written() {
-  local before
+  local db
   plain_worktree
-  before="$(all_databases)"
+  db="$(name_of_wt)"
   shim createdb "\"\$real\" \"\$@\" && mkdir '$T/wt/.env.localdb' && touch '$T/created'"
   must_fail 'rolled back' worktree-db create "$T/wt"
   [[ -e "$T/created" ]] || fail 'the test did not get as far as creating a database'
-  [[ "$(all_databases)" == "$before" ]] || fail 'database left behind'
+  ! exists "$db" || fail 'database left behind'
 }
 
 test_rolls_back_when_marking_fails() {
-  local before
+  local db
   plain_worktree
-  before="$(all_databases)"
+  db="$(name_of_wt)"
   # shellcheck disable=SC2016
   shim psql 'case " $* " in *" -c "*) exec "$real" "$@" ;; esac; sql="$(cat)"; case "$sql" in COMMENT*) exit 3 ;; esac; "$real" "$@" <<< "$sql"'
   must_fail 'rolled back' worktree-db create "$T/wt"
-  [[ "$(all_databases)" == "$before" ]] || fail 'database left behind'
+  ! exists "$db" || fail 'database left behind'
   [[ ! -e "$T/wt/.env.localdb" ]] || fail 'env file left behind'
 }
 
 test_rolls_back_when_interrupted() {
-  local before signal
+  local db signal
   plain_worktree
-  before="$(all_databases)"
+  db="$(name_of_wt)"
   # The signal arrives while createdb runs, before the tool knows the result.
   for signal in TERM INT HUP; do
     # shellcheck disable=SC2016
     shim createdb 'kill -'"$signal"' "$(ps -o ppid= -p $$ | tr -d " ")" 2>/dev/null; kill -'"$signal"' '"\$(cat '$T/pid')"'; "$real" "$@"'
     # shellcheck disable=SC2016
     must_fail 'error: interrupted' bash -c 'echo $$ > "$1/pid"; exec worktree-db create "$1/wt"' _ "$T"
-    [[ "$(all_databases)" == "$before" ]] || fail "database left behind after $signal"
+    ! exists "$db" || fail "database left behind after $signal"
     [[ ! -e "$T/wt/.env.localdb" ]] || fail 'env file left behind'
     PATH="${PATH#"$T/shim:"}"
   done
+}
+
+test_env_file_that_appears_during_create() {
+  local db
+  plain_worktree
+  db="$(name_of_wt)"
+  shim createdb "\"\$real\" \"\$@\" && ln -s '$T/target' '$T/wt/.env.localdb'"
+  echo precious > "$T/target"
+  must_fail 'rolled back' worktree-db create "$T/wt"
+  [[ "$(cat "$T/target")" == precious ]] || fail 'wrote through a symlink'
+  [[ -L "$T/wt/.env.localdb" ]] || fail 'deleted a file that it did not make'
+  ! exists "$db" || fail 'database left behind'
+}
+
+test_rolls_back_a_half_written_env_file() {
+  local db
+  if [[ ! -e /dev/full ]]; then echo '    (skipped: needs /dev/full)'; return 0; fi
+  plain_worktree
+  db="$(name_of_wt)"
+  shim createdb "\"\$real\" \"\$@\" && ln -s /dev/full '$T/wt/.env.localdb'" # opens, then every write fails
+  must_fail 'rolled back' worktree-db create "$T/wt"
+  [[ ! -L "$T/wt/.env.localdb" ]] || fail 'env file left behind'
+  ! exists "$db" || fail 'database left behind'
+}
+
+test_ignores_misleading_environment() {
+  plain_worktree
+  new_repo "$T/unrelated"
+  GIT_DIR="$T/unrelated/.git" GIT_WORK_TREE="$T/unrelated" quiet worktree-db create "$T/wt" || fail 'GIT_DIR was obeyed'
+  quiet worktree-db check "$T/wt"
+  PGHOSTADDR=not-an-address quiet worktree-db check "$T/wt" || fail 'PGHOSTADDR was obeyed'
+  PGSERVICE=no-such-service quiet worktree-db check "$T/wt" || fail 'PGSERVICE was obeyed'
+}
+
+test_refuses_newline_in_path() {
+  plain_worktree
+  git worktree add -q "$T/new"$'\n'"line" -b nl
+  must_fail 'contain a newline' worktree-db create "$T/new"$'\n'"line"
+  (cd "$T/new"$'\n'"line" && must_fail 'contain a newline' worktree-db create)
+  must_fail 'contain a newline' worktree-db clean "$T/gone"$'\n'"line"
+  [[ -z "$(databases)" ]] || fail 'something was created'
 }
 
 test_simultaneous_create_for_one_worktree() {
@@ -362,14 +432,14 @@ test_simultaneous_create_for_one_worktree() {
 }
 
 test_failed_create_never_deletes_what_another_process_made() {
-  local before
+  local db
   plain_worktree
-  before="$(all_databases)"
+  db="$(name_of_wt)"
   # The first call stands for another process that wins the race. Ours then fails.
   # shellcheck disable=SC2016
   shim createdb '"$real" "$@" && "$real" "$@"'
   must_fail 'could not create' worktree-db create "$T/wt"
-  [[ "$(all_databases)" != "$before" ]] || fail 'deleted the database of the other process'
+  exists "$db" || fail 'deleted the database of the other process'
 }
 
 # ---------------------------------------------------------------- check and list
@@ -383,6 +453,9 @@ test_check_notices_problems() {
   quiet worktree-db check "$T/wt"
   mv "$T/wt/.env.localdb" "$T/saved"
   must_fail 'is missing' worktree-db check "$T/wt"
+  ln -s "$T/saved" "$T/wt/.env.localdb"
+  must_fail 'does not hold the expected' worktree-db check "$T/wt"
+  rm "$T/wt/.env.localdb"
   sed 's/wt_/xx_/' "$T/saved" > "$T/wt/.env.localdb"
   must_fail 'does not hold the expected' worktree-db check "$T/wt"
   { cat "$T/saved"; echo 'DATABASE_URL=postgresql://other/db'; } > "$T/wt/.env.localdb"
@@ -409,6 +482,45 @@ test_list_states() {
   grep -q "^missing.*$T/nodb.*no database" <<< "$out" || fail "nodb: $out"
 }
 
+# A worker can write any comment on a database that it owns.
+test_list_cannot_be_forged_through_a_comment() {
+  local prefix out db esc=$'\033' bad
+  hooked_repo
+  quiet git worktree add "$T/wt" -b a
+  db="$(db_of "$T/wt")"
+  git worktree remove "$T/wt"
+  prefix="worktree-db:v1 repo=$(cat .git/worktree-db/id) path="
+  for bad in '/x\033[31mRED\nok\twt_fake\t/tmp/fake' '/x%1B[31mRED%0Aok%09wt_fake%09/tmp/fake' '/x%1B%5B31mRED%0Aok%09wt_fake' \
+    "/x${esc}[31mRED"$'\n'"ok wt_fake" "/x"$'\n'"wt_fake /tmp/fake"; do
+    psql -X -w -q -d postgres -v c="$prefix$bad" <<< "COMMENT ON DATABASE $db IS :'c'"
+    out="$(worktree-db list)"
+    [[ "$out" == "orphan"$'\t'"$db"$'\t'* && "$(wc -l <<< "$out" | tr -d ' ')" == 1 && "$out" != *"$esc"* && "$out" != *fake* ]] ||
+      fail "forged: $(printf '%q' "$out")"
+  done
+  # A forged database name must not add a row either.
+  psql -X -w -q -d postgres -v n="wt_x"$'\n'"wt_fake" -v c="$prefix/x" <<< "CREATE DATABASE :\"n\" TEMPLATE template0; COMMENT ON DATABASE :\"n\" IS :'c'"
+  [[ "$(worktree-db list)" != *fake* ]] || fail 'forged through the database name'
+  psql -X -w -q -d postgres -v n="wt_x"$'\n'"wt_fake" <<< 'DROP DATABASE :"n"'
+}
+
+test_urldecode_decodes_percent_pairs_only() {
+  local definition
+  definition="$(sed -n '/^urldecode() {/,/^}/p' "$work/bin/worktree-db")"
+  eval "$definition"
+  [[ "$(urldecode '%41\x42\n%zz%C3%A9%4')" == 'A\x42\n%zzé%4' ]] || fail "got: $(urldecode '%41\x42\n%zz%C3%A9%4')"
+}
+
+test_control_characters_in_paths_are_printed_escaped() {
+  local esc=$'\033' csi=$'\302\233' out
+  hooked_repo
+  git worktree add "$T/a${esc}[31m${csi}é" -b a > "$T/raw" 2>&1
+  out="$(worktree-db list; grep '^worktree-db' "$T/raw"; worktree-db clean "$T/typo$esc" 2>&1 || true)"
+  [[ "$out" == *'a\x1B[31m\xC2\x9Bé'* && "$out" == *'typo\x1B'* ]] || fail "not escaped: $(printf '%q' "$out")"
+  [[ "$out" != *"$esc"* && "$out" != *"$csi"* ]] || fail 'raw control characters printed'
+  git worktree remove "$T/a${esc}[31m${csi}é"
+  [[ "$(worktree-db list)" == orphan*'a\x1B[31m\xC2\x9Bé' ]] || fail 'orphan path not escaped'
+}
+
 # ---------------------------------------------------------------- clean
 
 test_clean_deletes_database_and_env_file() {
@@ -424,17 +536,28 @@ test_clean_deletes_database_and_env_file() {
 test_clean_fails_when_nothing_matched() {
   local db
   hooked_repo
-  must_fail 'nothing matched' worktree-db clean "$T/typo"
+  must_exit 3 'nothing matched' worktree-db clean "$T/typo"
+  rm "$T/repo/.git/worktree-db/id"
+  must_exit 3 'nothing matched' worktree-db clean "$T/typo"
   quiet git worktree add "$T/wt" -b a
   db="$(db_of "$T/wt")"
   must_fail 'nothing matched' worktree-db clean "$T/wtt"
   must_fail 'one path' worktree-db clean
   must_fail 'one path' worktree-db clean ''
   exists "$db" || fail 'wrong database deleted'
+  cp "$T/wt/.env.localdb" "$T/saved"
   quiet worktree-db clean "$T/wt"
-  must_fail 'nothing matched' worktree-db clean "$T/wt"
+  must_exit 3 'nothing matched' worktree-db clean "$T/wt"
+  # An env file without a database is not "already cleaned": the settings may be wrong.
+  cp "$T/saved" "$T/wt/.env.localdb"
+  must_exit 1 'still exists' worktree-db clean "$T/wt"
+  [[ -f "$T/wt/.env.localdb" ]] || fail 'env file deleted without its database'
+  must_exit 1 'main checkout' worktree-db clean .
+  # psql itself uses exit code 3. It must not leak out.
+  shim psql 'exit 3'
+  must_exit 1 'cannot read' worktree-db clean "$T/wt"
   cd "$T"
-  must_fail 'from inside its repository' worktree-db clean "$T/typo"
+  must_exit 1 'from inside its repository' worktree-db clean "$T/typo"
 }
 
 test_clean_refuses_main_checkout() {
@@ -474,11 +597,15 @@ test_two_clones_on_one_server() {
 }
 
 test_clean_refuses_a_database_it_did_not_mark() {
-  local db
+  local db marker
   plain_worktree
   quiet worktree-db create "$T/wt"
   db="$(db_of "$T/wt")"
   admin_sql "COMMENT ON DATABASE $db IS 'mine'"
+  must_fail 'Refusing to delete' worktree-db clean "$T/wt"
+  # Our own clone, but another path
+  marker="worktree-db:v1 repo=$(cat .git/worktree-db/id) path="
+  admin_sql "COMMENT ON DATABASE $db IS '$marker/other'"
   must_fail 'Refusing to delete' worktree-db clean "$T/wt"
   admin_sql "COMMENT ON DATABASE $db IS NULL"
   must_fail 'Refusing to delete' worktree-db clean "$T/wt"
@@ -612,7 +739,7 @@ test_neon_create_check_clean() {
   [[ "$(worktree-db list)" == "orphan"$'\t'"$name"* ]] || fail 'list does not show the orphan'
   quiet worktree-db clean "$T/My wt"
   [[ -z "$(neon_branches)" ]] || fail 'branch still exists'
-  must_fail 'nothing matched' worktree-db clean "$T/My wt"
+  must_exit 3 'nothing matched' worktree-db clean "$T/My wt"
 }
 
 test_neon_check_connects() {
