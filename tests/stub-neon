@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Stand-in for the neon CLI. It imitates the documented commands, not the service.
+# State: $NEON_STUB_DIR/branches, one name per line. Calls are logged to $NEON_STUB_DIR/calls.
+# NEON_STUB_FAIL holds the command that must fail, such as "connection-string".
+set -euo pipefail
+state="$NEON_STUB_DIR/branches"
+[[ -f "$state" ]] || echo main > "$state"
+printf '%s\n' "$*" >> "$NEON_STUB_DIR/calls"
+
+command="$1 ${2:-}"
+[[ "$1" != connection-string ]] || command="$1"
+name='' project=''
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    --project-id) project="${args[$((i + 1))]}" ;;
+    --name) name="${args[$((i + 1))]}" ;;
+  esac
+done
+[[ -n "$project" ]] || { echo "stub: no --project-id" >&2; exit 2; }
+[[ "$command" != "${NEON_STUB_FAIL:-none}" ]] || { echo "stub: $command failed on request" >&2; exit 1; }
+
+case "$command" in
+  'branches list')
+    [[ "$*" == *'--output json'* ]] || exit 2
+    echo '['
+    sep=''
+    while read -r branch; do
+      printf '%s  {\n    "id": "br-x",\n    "name": "%s",\n    "default": false\n  }' "$sep" "$branch"
+      sep=$',\n'
+    done < "$state"
+    printf '\n]\n' ;;
+  'branches create')
+    ! grep -qxF -- "$name" "$state" || { echo 'stub: branch already exists' >&2; exit 1; }
+    echo "$name" >> "$state"
+    echo 'postgresql://owner:PASSWORD-ON-STDOUT@stub/db' ;;
+  'branches delete')
+    grep -qxF -- "$3" "$state" || { echo 'stub: branch not found' >&2; exit 1; }
+    grep -vxF -- "$3" "$state" > "$state.tmp" || true
+    mv "$state.tmp" "$state" ;;
+  connection-string)
+    grep -qxF -- "$2" "$state" || { echo 'stub: branch not found' >&2; exit 1; }
+    echo "${NEON_STUB_URL:-postgresql://owner:p%40ss@stub.invalid/db?sslmode=require&x=$2}" ;;
+  *) echo "stub: unknown command: $*" >&2; exit 2 ;;
+esac
